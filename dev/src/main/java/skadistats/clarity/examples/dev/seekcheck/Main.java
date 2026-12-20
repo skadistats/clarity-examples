@@ -48,12 +48,15 @@ import java.util.TreeSet;
  * length paths, which the iterator does not enumerate, and the getter returns null for everything unset, out of
  * range or below an absent sub state. Events that violate the expected sequence (create over an existing entity,
  * any other event for an unknown one) are counted as "mirror sequence" kinds.
- * <p>Arguments: {@code [--step N] [--linear-mirror] [--mirror-detail N] replay...}, default step 3000. With
+ * <p>Arguments: {@code [--step N] [--snapshot INTERVAL] [--linear-mirror] [--mirror-detail N] [--seed N] [--order shuffled|ascending|descending] [--play-after] replay...}, default step 3000. With
  * {@code --linear-mirror} the mirror also runs during the linear pass and is compared at the same ticks. Clarity
  * does not emit updates for inactive entities and emits only entered when one becomes active again, so in linear
  * mode the mirror takes a fresh baseline of an entity's values on entered; seek mode stays strict, because the seek
  * completion announces every change. {@code --mirror-detail N} prints the differing field paths of the first N
- * value-mismatching entities per check.
+ * value-mismatching entities per check. {@code --seed} and {@code --order} choose the seek order (default shuffled,
+ * seed 42). With {@code --play-after}, after each seek to one of the first third of the checkpoints the runner plays
+ * forward tick by tick through every later checkpoint and compares state and mirror (which rebaselines on entered, as
+ * in linear playback) at each of them.
  * <p>Run: {@code ./gradlew :dev:seekcheckRun --args "path/to/replay.dem"}
  */
 @Example(name = "seekcheck", description = "Compare entity state after seeking with linear playback", category = Category.DEV)
@@ -114,10 +117,14 @@ public class Main {
     @UsesEntities
     public static class Mirror {
         final Map<Integer, MirrorEntity> entities = new TreeMap<>();
-        final Map<String, Integer> kinds;
-        final boolean rebaselineOnEnter;
+        volatile Map<String, Integer> kinds;
+        volatile boolean rebaselineOnEnter;
 
         Mirror(Map<String, Integer> kinds, boolean rebaselineOnEnter) {
+            phase(kinds, rebaselineOnEnter);
+        }
+
+        void phase(Map<String, Integer> kinds, boolean rebaselineOnEnter) {
             this.kinds = kinds;
             this.rebaselineOnEnter = rebaselineOnEnter;
         }
@@ -264,7 +271,8 @@ public class Main {
                 continue;
             }
             var realHash = real.get(fp);
-            if (realHash == null) {
+            var listed = realHash != null;
+            if (!listed) {
                 var value = peek(e, fp);
                 if (value == null) {
                     result.add(new PathDifference(fp, "stale in mirror"));
@@ -273,7 +281,7 @@ public class Main {
                 realHash = valueHash(value);
             }
             if (!mirrorHash.equals(realHash)) {
-                result.add(new PathDifference(fp, "changed unannounced"));
+                result.add(new PathDifference(fp, listed ? "changed unannounced" : "changed unannounced, not listed by iterator"));
             }
         }
         return result;
@@ -341,55 +349,125 @@ public class Main {
         return differing;
     }
 
-    static void check(String replay, int step, boolean linearMirror, int detail) throws Exception {
-        var recorder = new Recorder(step);
+    enum Order {
+        SHUFFLED, ASCENDING, DESCENDING
+    }
+
+    record Options(int step, int detail, boolean linearMirror, int snapshotInterval, long seed, Order order, boolean playAfter) {
+    }
+
+    static final class Tally {
+        final String stateLabel;
+        final String mirrorLabel;
+        final Map<String, Integer> kinds = new TreeMap<>();
+        final Map<String, Integer> mirrorKinds = new TreeMap<>();
+        int checks;
+        int inexact;
+        int mirrorInexact;
+
+        Tally(String stateLabel, String mirrorLabel) {
+            this.stateLabel = stateLabel;
+            this.mirrorLabel = mirrorLabel;
+        }
+
+        void report(String replay) {
+            System.out.println(replay + " " + stateLabel + " " + checks + " inexact " + inexact);
+            printKinds(kinds);
+            System.out.println(replay + " " + mirrorLabel + " " + checks + " inexact " + mirrorInexact);
+            printKinds(mirrorKinds);
+        }
+    }
+
+    static final class Verifier {
+        final String replay;
+        final Recorder recorder;
+        final Mirror mirror;
+        final int detail;
+        ControllableRunner runner;
+
+        Verifier(String replay, Recorder recorder, Mirror mirror, int detail) {
+            this.replay = replay;
+            this.recorder = recorder;
+            this.mirror = mirror;
+            this.detail = detail;
+        }
+
+        void verify(int tick, String what, Tally tally) {
+            tally.checks++;
+            var entities = runner.getContext().getProcessor(Entities.class);
+            var mirrorDiffering = compareMirror(mirror, entities, detail);
+            if (mirrorDiffering > 0) {
+                tally.mirrorInexact++;
+                System.out.println(replay + " " + what + "tick " + tick + " mirror differing " + mirrorDiffering);
+            }
+            var actual = snapshot(entities);
+            var expected = recorder.states.get(tick);
+            var indices = new TreeSet<>(expected.keySet());
+            indices.addAll(actual.keySet());
+            var differing = 0;
+            for (var idx : indices) {
+                var exp = expected.get(idx);
+                var act = actual.get(idx);
+                if (Objects.equals(exp, act)) continue;
+                differing++;
+                var kind = structuralKind("", view(exp), view(act));
+                tally.kinds.merge(kind != null ? kind : valuesKind("", view(exp)), 1, Integer::sum);
+            }
+            if (differing > 0) {
+                tally.inexact++;
+                System.out.println(replay + " " + what + "tick " + tick + " entities " + expected.size() + " differing " + differing);
+            }
+        }
+    }
+
+    static void check(String replay, Options options) throws Exception {
+        var recorder = new Recorder(options.step());
         var linearKinds = new TreeMap<String, Integer>();
-        var linear = new LinearMirror(step, linearKinds, detail);
+        var linear = new LinearMirror(options.step(), linearKinds, options.detail());
         try (var source = new MappedFileSource(replay)) {
-            if (linearMirror) {
+            if (options.linearMirror()) {
                 new SimpleRunner(source).runWith(recorder, linear);
             } else {
                 new SimpleRunner(source).runWith(recorder);
             }
         }
-        if (linearMirror) {
+        if (options.linearMirror()) {
             System.out.println(replay + " linear mirror checks " + linear.checks + " inexact " + linear.inexact);
             printKinds(linearKinds);
         }
-        var ticks = new ArrayList<>(recorder.states.keySet());
-        Collections.shuffle(ticks, new Random(42));
-        var inexact = 0;
-        var kinds = new TreeMap<String, Integer>();
-        var mirrorKinds = new TreeMap<String, Integer>();
-        var mirrorInexact = 0;
-        var mirror = new Mirror(mirrorKinds, false);
+        var checkpoints = new ArrayList<>(recorder.states.keySet());
+        var ticks = new ArrayList<>(checkpoints);
+        switch (options.order()) {
+            case SHUFFLED -> Collections.shuffle(ticks, new Random(options.seed()));
+            case DESCENDING -> Collections.reverse(ticks);
+            case ASCENDING -> {
+            }
+        }
+        var playAfterCount = Math.max(1, checkpoints.size() / 3);
+        var seeks = new Tally("seeks", "mirror checks");
+        var play = new Tally("play-after checks", "play-after mirror checks");
+        var mirror = new Mirror(seeks.mirrorKinds, false);
+        var verifier = new Verifier(replay, recorder, mirror, options.detail());
         try (var source = new MappedFileSource(replay)) {
-            var runner = new ControllableRunner(source).runWith(new Seeker(), mirror);
+            var runner = new ControllableRunner(source);
+            if (options.snapshotInterval() > 0) {
+                runner.withSnapshotSeek(options.snapshotInterval());
+            }
+            runner.runWith(new Seeker(), mirror);
+            verifier.runner = runner;
             try {
                 for (var tick : ticks) {
+                    mirror.phase(seeks.mirrorKinds, false);
                     runner.seek(tick);
-                    var entities = runner.getContext().getProcessor(Entities.class);
-                    var mirrorDiffering = compareMirror(mirror, entities, detail);
-                    if (mirrorDiffering > 0) {
-                        mirrorInexact++;
-                        System.out.println(replay + " tick " + tick + " mirror differing " + mirrorDiffering);
-                    }
-                    var actual = snapshot(entities);
-                    var expected = recorder.states.get(tick);
-                    var indices = new TreeSet<>(expected.keySet());
-                    indices.addAll(actual.keySet());
-                    var differing = 0;
-                    for (var idx : indices) {
-                        var exp = expected.get(idx);
-                        var act = actual.get(idx);
-                        if (Objects.equals(exp, act)) continue;
-                        differing++;
-                        var kind = structuralKind("", view(exp), view(act));
-                        kinds.merge(kind != null ? kind : valuesKind("", view(exp)), 1, Integer::sum);
-                    }
-                    if (differing > 0) {
-                        inexact++;
-                        System.out.println(replay + " tick " + tick + " entities " + expected.size() + " differing " + differing);
+                    verifier.verify(tick, "", seeks);
+                    if (options.playAfter() && checkpoints.indexOf(tick) < playAfterCount) {
+                        mirror.phase(play.mirrorKinds, true);
+                        for (var later : checkpoints.subList(checkpoints.indexOf(tick) + 1, checkpoints.size())) {
+                            while (runner.getTick() < later) {
+                                runner.tick();
+                            }
+                            verifier.verify(later, "play-after " + tick + " -> ", play);
+                        }
                     }
                 }
             } finally {
@@ -397,10 +475,10 @@ public class Main {
                 runner.join();
             }
         }
-        System.out.println(replay + " seeks " + ticks.size() + " inexact " + inexact);
-        printKinds(kinds);
-        System.out.println(replay + " mirror checks " + ticks.size() + " inexact " + mirrorInexact);
-        printKinds(mirrorKinds);
+        seeks.report(replay);
+        if (options.playAfter()) {
+            play.report(replay);
+        }
     }
 
     static View view(Snapshot s) {
@@ -425,7 +503,7 @@ public class Main {
 
     static void fail(String message) {
         System.err.println(message);
-        System.err.println("usage: [--step N] [--linear-mirror] [--mirror-detail N] replay...");
+        System.err.println("usage: [--step N] [--snapshot INTERVAL] [--linear-mirror] [--mirror-detail N] [--seed N] [--order shuffled|ascending|descending] [--play-after] replay...");
         System.exit(2);
     }
 
@@ -433,17 +511,32 @@ public class Main {
         var step = 3000;
         var detail = 0;
         var linearMirror = false;
+        var snapshotInterval = 0;
+        var seed = 42L;
+        var order = Order.SHUFFLED;
+        var playAfter = false;
         var i = 0;
         for (; i < args.length && args[i].startsWith("--"); i++) {
             switch (args[i]) {
                 case "--step" -> step = intArg(args, ++i, 1);
                 case "--mirror-detail" -> detail = intArg(args, ++i, 0);
+                case "--snapshot" -> snapshotInterval = intArg(args, ++i, 1);
+                case "--seed" -> seed = intArg(args, ++i, Integer.MIN_VALUE);
+                case "--order" -> {
+                    try {
+                        order = Order.valueOf(args[++i].toUpperCase());
+                    } catch (RuntimeException ex) {
+                        fail("invalid value for --order");
+                    }
+                }
                 case "--linear-mirror" -> linearMirror = true;
+                case "--play-after" -> playAfter = true;
                 default -> fail("unknown option " + args[i]);
             }
         }
+        var options = new Options(step, detail, linearMirror, snapshotInterval, seed, order, playAfter);
         for (; i < args.length; i++) {
-            check(args[i], step, linearMirror, detail);
+            check(args[i], options);
         }
     }
 
