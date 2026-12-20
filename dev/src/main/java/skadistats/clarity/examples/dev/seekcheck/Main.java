@@ -5,7 +5,9 @@ import skadistats.clarity.examples.shared.Example;
 import skadistats.clarity.model.EngineId;
 import skadistats.clarity.model.Entity;
 import skadistats.clarity.model.FieldPath;
+import skadistats.clarity.model.s2.S2FieldPath;
 import skadistats.clarity.model.s2.Serializer;
+import skadistats.clarity.model.s2.field.VectorField;
 import skadistats.clarity.processor.entities.Entities;
 import skadistats.clarity.processor.entities.OnEntityCreated;
 import skadistats.clarity.processor.entities.OnEntityDeleted;
@@ -20,6 +22,8 @@ import skadistats.clarity.processor.runner.ControllableRunner;
 import skadistats.clarity.processor.runner.SimpleRunner;
 import skadistats.clarity.util.FieldPathUtil;
 import skadistats.clarity.source.MappedFileSource;
+import skadistats.clarity.state.s2.S2EntityState;
+import skadistats.clarity.state.s2.S2EntityStateType;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -51,7 +55,9 @@ import java.util.TreeSet;
  * that appeared are announced by the updated event that follows it. A path exists in the real state if the state's
  * field path iterator lists it, or if the value getter returns non-null for it; the second criterion covers vector
  * length paths, which the iterator does not enumerate, and the getter returns null for everything unset, out of
- * range or below an absent sub state. Events that violate the expected sequence (create over an existing entity,
+ * range or below an absent sub state. A mirror length of 0 for a vector path the real state no longer resolves
+ * is not a difference: a vector without a length is empty, and dropping an element that holds no leaf paths raises
+ * no property count change that would prune the mirror, in linear playback either. Events that violate the expected sequence (create over an existing entity,
  * any other event for an unknown one) are counted as "mirror sequence" kinds.
  * <p>Arguments: {@code [--step N] [--snapshot INTERVAL] [--linear-mirror] [--mirror-detail N] [--seed N] [--order shuffled|ascending|descending] [--play-after] replay...}, default step 3000. With
  * {@code --linear-mirror} the mirror also runs during the linear pass and is compared at the same ticks. Clarity
@@ -267,6 +273,16 @@ public class Main {
     record PathDifference(FieldPath fp, String kind) {
     }
 
+    static boolean isEmptyVectorLength(Entity e, FieldPath fp, int mirrorHash) {
+        try {
+            return e.getState() instanceof S2EntityState s2
+                    && s2.getFieldForFieldPath((S2FieldPath) fp) instanceof VectorField
+                    && mirrorHash == valueHash(0);
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
     static List<PathDifference> pathDifferences(MirrorEntity m, Entity e) {
         var real = valueHashes(e);
         var paths = new TreeSet<FieldPath>(FieldPathUtil::compare);
@@ -284,7 +300,9 @@ public class Main {
             if (!listed) {
                 var value = peek(e, fp);
                 if (value == null) {
-                    result.add(new PathDifference(fp, "stale in mirror"));
+                    if (!isEmptyVectorLength(e, fp, mirrorHash)) {
+                        result.add(new PathDifference(fp, "stale in mirror"));
+                    }
                     continue;
                 }
                 realHash = valueHash(value);
@@ -362,7 +380,7 @@ public class Main {
         SHUFFLED, ASCENDING, DESCENDING
     }
 
-    record Options(int step, int detail, boolean linearMirror, int snapshotInterval, long seed, Order order, boolean playAfter) {
+    record Options(int step, int detail, boolean linearMirror, int snapshotInterval, long seed, Order order, boolean playAfter, S2EntityStateType s2State) {
     }
 
     static final class Tally {
@@ -456,7 +474,9 @@ public class Main {
             if (options.linearMirror()) {
                 processors.add(linear);
             }
-            new SimpleRunner(source).runWith(processors.toArray());
+            var linearRunner = new SimpleRunner(source);
+            if (options.s2State() != null) linearRunner.withS2EntityState(options.s2State());
+            linearRunner.runWith(processors.toArray());
         }
         if (options.linearMirror()) {
             System.out.println(replay + " linear mirror checks " + linear.checks + " inexact " + linear.inexact);
@@ -477,6 +497,9 @@ public class Main {
         var verifier = new Verifier(replay, recorder, mirror, options.detail(), engine);
         try (var source = new MappedFileSource(replay)) {
             var runner = new ControllableRunner(source);
+            if (options.s2State() != null) {
+                runner.withS2EntityState(options.s2State());
+            }
             if (options.snapshotInterval() > 0) {
                 runner.withSnapshotSeek(options.snapshotInterval());
             }
@@ -533,7 +556,7 @@ public class Main {
 
     static void fail(String message) {
         System.err.println(message);
-        System.err.println("usage: [--step N] [--snapshot INTERVAL] [--linear-mirror] [--mirror-detail N] [--seed N] [--order shuffled|ascending|descending] [--play-after] replay...");
+        System.err.println("usage: [--step N] [--snapshot INTERVAL] [--linear-mirror] [--mirror-detail N] [--seed N] [--order shuffled|ascending|descending] [--play-after] [--s2-state FLAT|NESTED_ARRAY|TREE_MAP] replay...");
         System.exit(2);
     }
 
@@ -545,6 +568,7 @@ public class Main {
         var seed = 42L;
         var order = Order.SHUFFLED;
         var playAfter = false;
+        S2EntityStateType s2State = null;
         var i = 0;
         for (; i < args.length && args[i].startsWith("--"); i++) {
             switch (args[i]) {
@@ -561,10 +585,17 @@ public class Main {
                 }
                 case "--linear-mirror" -> linearMirror = true;
                 case "--play-after" -> playAfter = true;
+                case "--s2-state" -> {
+                    try {
+                        s2State = S2EntityStateType.valueOf(args[++i].toUpperCase());
+                    } catch (RuntimeException ex) {
+                        fail("invalid value for --s2-state");
+                    }
+                }
                 default -> fail("unknown option " + args[i]);
             }
         }
-        var options = new Options(step, detail, linearMirror, snapshotInterval, seed, order, playAfter);
+        var options = new Options(step, detail, linearMirror, snapshotInterval, seed, order, playAfter, s2State);
         for (; i < args.length; i++) {
             check(args[i], options);
         }
