@@ -19,15 +19,20 @@ import skadistats.clarity.examples.shared.Example;
  * After {@code runWith} it waits at the end of tick 0. {@link ControllableRunner#seek(int)} blocks until the
  * runner is at the end of the requested tick, so the state of the processors (here: entities) is consistent
  * when it returns. A small forward step is simply processed; a backward or far-forward seek repositions the
- * source to the nearest preceding full packet / string table data and processes from there.</p>
+ * source to a restore point and processes from there. The restore point depends on the seek mode:</p>
+ * <ul>
+ * <li>full packet (default): the nearest preceding full packet. Fast, as it jumps without playing the replay, but
+ * not exact on every engine.</li>
+ * <li>snapshot (second argument, the interval in ticks, e.g. {@code 1000}): the runner snapshots its state while
+ * playing forward and restores the nearest snapshot. Exact, but a tick is first reached by playing the replay
+ * forward, and every snapshot costs about 0.6 to 3.7 MB.</li>
+ * </ul>
  *
  * <p>The example performs {@code N_SEEKS} (1000) seeks to random ticks between 0 and the last tick and logs the
  * total time and the time per seek. No entity data is printed. The example code is not
- * engine-specific; it needs a source that can be repositioned, such as {@link MappedFileSource}. For
- * CSGO, which does not allow full-packet seeking, a far-forward seek is processed forward from the current
- * position instead of from a full packet.</p>
+ * engine-specific; it needs a source that can be repositioned, such as {@link MappedFileSource}.</p>
  *
- * <p>Run: {@code ./gradlew :examples:seekRun --args "path/to/replay.dem"}</p>
+ * <p>Run: {@code ./gradlew :examples:seekRun --args "path/to/replay.dem [snapshotIntervalTicks]"}</p>
  */
 // Registers the Entities processor so that every seek includes rebuilding the entity state.
 @UsesEntities
@@ -42,11 +47,17 @@ public class Main {
         String replay = ReplayChooser.choose(args);
         if (replay == null) return;
         try (MappedFileSource source = new MappedFileSource(replay)) {
+            ControllableRunner runner = new ControllableRunner(source);
+            if (args.length > 1) {
+                runner.withSnapshotSeek(Integer.parseInt(args[1]));
+            } else {
+                runner.withFullPacketSeek();
+            }
             // Starts the runner thread; it stops at the end of tick 0 and waits for seek()/tick() calls.
-            ControllableRunner runner = new ControllableRunner(source).runWith(this);
+            runner.runWith(this);
             try {
                 int lastTick = runner.getLastTick();
-                Random r = new Random();
+                Random r = new Random(42);
                 int i = N_SEEKS;
                 long tStart = System.nanoTime();
                 while (i-- > 0) {

@@ -2,6 +2,7 @@ package skadistats.clarity.examples.dev.seekcheck;
 
 import skadistats.clarity.examples.shared.Category;
 import skadistats.clarity.examples.shared.Example;
+import skadistats.clarity.model.EngineId;
 import skadistats.clarity.model.Entity;
 import skadistats.clarity.model.FieldPath;
 import skadistats.clarity.model.s2.Serializer;
@@ -34,11 +35,15 @@ import java.util.TreeSet;
 /**
  * Regression check for seeking. Plays the replay linearly and records the complete entity state (class, serial and
  * every property value of every entity) at every {@code step}th tick, then seeks to those ticks in random order with
- * a {@link ControllableRunner} and compares. Prints one line per inexact seek and a summary per replay, with the
+ * a {@link ControllableRunner} and compares. The string tables, resources and player infos are recorded and compared
+ * as well (see {@link ProcessorState}). Prints one line per inexact seek and a summary per replay, with the
  * differing entities grouped by kind (missing, extra, other class, other activity, other values), activity and
  * class. Entities that are inactive (out of PVS) are not part of a full packet, so after a seek they may be missing.
- * Seeks start from the latest full packet the runner has indexed so far, which depends on earlier seeks, so the
- * result for a tick can depend on the seek order (fixed seed).
+ * In full packet mode (default) a seek starts from the largest full packet at or below the target, so it is inexact
+ * where the replay's full packets are incomplete. With {@code --snapshot} the runner seeks in snapshot mode: a seek
+ * starts from the latest snapshot at or below the target, and 0 mismatches are expected. The compared state covers
+ * entities, the event mirror, string tables, {@code Resources} and {@code PlayerInfo}; {@code --play-after} also
+ * compares after playing forward from a seek.
  * <p>An event mirror attached to the seeking runner rebuilds identity, activity and property values of all entities
  * purely from created, updated, entered, left, property-count-changed and deleted events and is compared with the
  * real entity state after every seek; differences are reported as separate "mirror" kinds, with the real state as
@@ -65,10 +70,13 @@ public class Main {
     @UsesEntities
     public static class Recorder {
         final int step;
+        final EngineId engine;
         final Map<Integer, Map<Integer, Snapshot>> states = new TreeMap<>();
+        final Map<Integer, ProcessorState> processorStates = new TreeMap<>();
 
-        Recorder(int step) {
+        Recorder(int step, EngineId engine) {
             this.step = step;
+            this.engine = engine;
         }
 
         @OnTickEnd
@@ -76,6 +84,7 @@ public class Main {
             var tick = ctx.getTick();
             if (tick > 0 && tick % step == 0) {
                 states.put(tick, snapshot(ctx.getProcessor(Entities.class)));
+                processorStates.put(tick, ProcessorState.capture(ctx, engine));
             }
         }
     }
@@ -360,14 +369,18 @@ public class Main {
         final String stateLabel;
         final String mirrorLabel;
         final Map<String, Integer> kinds = new TreeMap<>();
+        final String processorLabel;
         final Map<String, Integer> mirrorKinds = new TreeMap<>();
+        final Map<String, Integer> processorKinds = new TreeMap<>();
         int checks;
         int inexact;
         int mirrorInexact;
+        int processorInexact;
 
-        Tally(String stateLabel, String mirrorLabel) {
+        Tally(String stateLabel, String mirrorLabel, String processorLabel) {
             this.stateLabel = stateLabel;
             this.mirrorLabel = mirrorLabel;
+            this.processorLabel = processorLabel;
         }
 
         void report(String replay) {
@@ -375,6 +388,8 @@ public class Main {
             printKinds(kinds);
             System.out.println(replay + " " + mirrorLabel + " " + checks + " inexact " + mirrorInexact);
             printKinds(mirrorKinds);
+            System.out.println(replay + " " + processorLabel + " " + checks + " inexact " + processorInexact);
+            printKinds(processorKinds);
         }
     }
 
@@ -383,13 +398,15 @@ public class Main {
         final Recorder recorder;
         final Mirror mirror;
         final int detail;
+        final EngineId engine;
         ControllableRunner runner;
 
-        Verifier(String replay, Recorder recorder, Mirror mirror, int detail) {
+        Verifier(String replay, Recorder recorder, Mirror mirror, int detail, EngineId engine) {
             this.replay = replay;
             this.recorder = recorder;
             this.mirror = mirror;
             this.detail = detail;
+            this.engine = engine;
         }
 
         void verify(int tick, String what, Tally tally) {
@@ -399,6 +416,10 @@ public class Main {
             if (mirrorDiffering > 0) {
                 tally.mirrorInexact++;
                 System.out.println(replay + " " + what + "tick " + tick + " mirror differing " + mirrorDiffering);
+            }
+            var processorState = ProcessorState.capture(runner.getContext(), engine);
+            if (ProcessorState.compare(replay + " " + what + "tick " + tick, recorder.processorStates.get(tick), processorState, tally.processorKinds) > 0) {
+                tally.processorInexact++;
             }
             var actual = snapshot(entities);
             var expected = recorder.states.get(tick);
@@ -421,15 +442,21 @@ public class Main {
     }
 
     static void check(String replay, Options options) throws Exception {
-        var recorder = new Recorder(options.step());
+        EngineId engine;
+        try (var source = new MappedFileSource(replay)) {
+            engine = source.determineEngineType().getId();
+        }
+        var recorder = new Recorder(options.step(), engine);
+        var probes = ProcessorState.probes(engine);
         var linearKinds = new TreeMap<String, Integer>();
         var linear = new LinearMirror(options.step(), linearKinds, options.detail());
         try (var source = new MappedFileSource(replay)) {
+            var processors = new ArrayList<Object>(probes);
+            processors.add(recorder);
             if (options.linearMirror()) {
-                new SimpleRunner(source).runWith(recorder, linear);
-            } else {
-                new SimpleRunner(source).runWith(recorder);
+                processors.add(linear);
             }
+            new SimpleRunner(source).runWith(processors.toArray());
         }
         if (options.linearMirror()) {
             System.out.println(replay + " linear mirror checks " + linear.checks + " inexact " + linear.inexact);
@@ -444,16 +471,19 @@ public class Main {
             }
         }
         var playAfterCount = Math.max(1, checkpoints.size() / 3);
-        var seeks = new Tally("seeks", "mirror checks");
-        var play = new Tally("play-after checks", "play-after mirror checks");
+        var seeks = new Tally("seeks", "mirror checks", "processor checks");
+        var play = new Tally("play-after checks", "play-after mirror checks", "play-after processor checks");
         var mirror = new Mirror(seeks.mirrorKinds, false);
-        var verifier = new Verifier(replay, recorder, mirror, options.detail());
+        var verifier = new Verifier(replay, recorder, mirror, options.detail(), engine);
         try (var source = new MappedFileSource(replay)) {
             var runner = new ControllableRunner(source);
             if (options.snapshotInterval() > 0) {
                 runner.withSnapshotSeek(options.snapshotInterval());
             }
-            runner.runWith(new Seeker(), mirror);
+            var seekProcessors = new ArrayList<Object>(probes);
+            seekProcessors.add(new Seeker());
+            seekProcessors.add(mirror);
+            runner.runWith(seekProcessors.toArray());
             verifier.runner = runner;
             try {
                 for (var tick : ticks) {

@@ -65,8 +65,10 @@ public class Main {
 
     public Main(String fileName) throws IOException, InterruptedException {
         try (MappedFileSource source = new MappedFileSource(fileName)) {
-            // runWith starts the runner thread and returns; the runner then waits at the end of tick 0.
-            runner = new ControllableRunner(source).runWith(this);
+            // Full packet seeking jumps to the end without playing the replay. It is the default; withFullPacketSeek()
+            // is only here to document that this example relies on it.
+            // runWith starts the runner thread and returns, and the runner then waits at the end of tick 0.
+            runner = new ControllableRunner(source).withFullPacketSeek().runWith(this);
             try {
                 // Blocks until the end of the last tick is reached; the entity state is then the final state.
                 runner.seek(runner.getLastTick());

@@ -202,12 +202,28 @@ Follow the instructions above to build and run it with
 
 This example shows how to use the `PlayerResource` entity as well as the `ControllableRunner`.
 It outputs the score table at the end of the match. For getting to the result as fast as possible, it does not
-run the complete replay, but instead uses the `ControllableRunner` to directly seek to the last tick in the replay.
+run the complete replay, but instead uses the `ControllableRunner` in full packet mode to directly seek to the last tick
+in the replay.
 
 You can find it under [skadistats.clarity.examples.matchend.Main.java](./examples/src/main/java/skadistats/clarity/examples/matchend/Main.java).
 Follow the instructions above to build and run it with
 
     <exampleName> = matchend
+
+### Seeking in a replay
+
+This example benchmarks random seeking with the `ControllableRunner`.
+
+`ControllableRunner` has two seek modes, chosen before the run starts. `withFullPacketSeek()` (the default) jumps to the
+last full packet before the target without playing the replay. That is fast, but not exact on every engine.
+`withSnapshotSeek(interval)` takes snapshots of the processor state while playing forward and restores them on seeks.
+That is exact, but a tick is first reached by playing the replay forward to it, and each snapshot needs roughly 0.6 to 3.7 MB.
+Pass a snapshot interval in ticks as second argument for snapshot mode, otherwise full packet mode is used.
+
+You can find it under [skadistats.clarity.examples.seek.Main.java](./examples/src/main/java/skadistats/clarity/examples/seek/Main.java).
+Follow the instructions above to build and run it with
+
+    <exampleName> = seek
 
 ### Tracking spawns / deaths
 
