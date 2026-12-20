@@ -6,17 +6,25 @@ import skadistats.clarity.model.Entity;
 import skadistats.clarity.model.FieldPath;
 import skadistats.clarity.model.s2.Serializer;
 import skadistats.clarity.processor.entities.Entities;
+import skadistats.clarity.processor.entities.OnEntityCreated;
+import skadistats.clarity.processor.entities.OnEntityDeleted;
+import skadistats.clarity.processor.entities.OnEntityEntered;
+import skadistats.clarity.processor.entities.OnEntityLeft;
+import skadistats.clarity.processor.entities.OnEntityPropertyCountChanged;
+import skadistats.clarity.processor.entities.OnEntityUpdated;
 import skadistats.clarity.processor.entities.UsesEntities;
 import skadistats.clarity.processor.reader.OnTickEnd;
 import skadistats.clarity.processor.runner.Context;
 import skadistats.clarity.processor.runner.ControllableRunner;
 import skadistats.clarity.processor.runner.SimpleRunner;
+import skadistats.clarity.util.FieldPathUtil;
 import skadistats.clarity.source.MappedFileSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
@@ -31,7 +39,21 @@ import java.util.TreeSet;
  * class. Entities that are inactive (out of PVS) are not part of a full packet, so after a seek they may be missing.
  * Seeks start from the latest full packet the runner has indexed so far, which depends on earlier seeks, so the
  * result for a tick can depend on the seek order (fixed seed).
- * <p>Arguments: {@code [--step N] replay...}, default step 3000.
+ * <p>An event mirror attached to the seeking runner rebuilds identity, activity and property values of all entities
+ * purely from created, updated, entered, left, property-count-changed and deleted events and is compared with the
+ * real entity state after every seek; differences are reported as separate "mirror" kinds, with the real state as
+ * the expected side. A count change only drops mirror paths that no longer exist in the real state, because paths
+ * that appeared are announced by the updated event that follows it. A path exists in the real state if the state's
+ * field path iterator lists it, or if the value getter returns non-null for it; the second criterion covers vector
+ * length paths, which the iterator does not enumerate, and the getter returns null for everything unset, out of
+ * range or below an absent sub state. Events that violate the expected sequence (create over an existing entity,
+ * any other event for an unknown one) are counted as "mirror sequence" kinds.
+ * <p>Arguments: {@code [--step N] [--linear-mirror] [--mirror-detail N] replay...}, default step 3000. With
+ * {@code --linear-mirror} the mirror also runs during the linear pass and is compared at the same ticks. Clarity
+ * does not emit updates for inactive entities and emits only entered when one becomes active again, so in linear
+ * mode the mirror takes a fresh baseline of an entity's values on entered; seek mode stays strict, because the seek
+ * completion announces every change. {@code --mirror-detail N} prints the differing field paths of the first N
+ * value-mismatching entities per check.
  * <p>Run: {@code ./gradlew :dev:seekcheckRun --args "path/to/replay.dem"}
  */
 @Example(name = "seekcheck", description = "Compare entity state after seeking with linear playback", category = Category.DEV)
@@ -59,6 +81,101 @@ public class Main {
     public static class Seeker {
     }
 
+    @UsesEntities
+    public static class LinearMirror extends Mirror {
+        final int step;
+        final int detail;
+        int checks;
+        int inexact;
+
+        LinearMirror(int step, Map<String, Integer> kinds, int detail) {
+            super(kinds, true);
+            this.step = step;
+            this.detail = detail;
+        }
+
+        @OnTickEnd
+        public void onTickEnd(Context ctx, boolean synthetic) {
+            var tick = ctx.getTick();
+            if (tick > 0 && tick % step == 0) {
+                checks++;
+                var differing = compareMirror(this, ctx.getProcessor(Entities.class), detail);
+                if (differing > 0) {
+                    inexact++;
+                    System.out.println("linear tick " + tick + " mirror differing " + differing);
+                }
+            }
+        }
+    }
+
+    record MirrorEntity(String dtName, int serial, int handle, boolean active, Map<FieldPath, Integer> values) {
+    }
+
+    @UsesEntities
+    public static class Mirror {
+        final Map<Integer, MirrorEntity> entities = new TreeMap<>();
+        final Map<String, Integer> kinds;
+        final boolean rebaselineOnEnter;
+
+        Mirror(Map<String, Integer> kinds, boolean rebaselineOnEnter) {
+            this.kinds = kinds;
+            this.rebaselineOnEnter = rebaselineOnEnter;
+        }
+
+        @OnEntityCreated
+        public void onCreated(Entity e) {
+            if (entities.containsKey(e.getIndex())) sequenceViolation("create over existing", e);
+            entities.put(e.getIndex(), new MirrorEntity(e.getDtClass().getDtName(), e.getSerial(), e.getHandle(), false, valueHashes(e)));
+        }
+
+        @OnEntityUpdated
+        public void onUpdated(Entity e, FieldPath[] fps, int n) {
+            var m = known("update", e);
+            if (m == null) return;
+            for (var i = 0; i < n; i++) {
+                m.values().put(fps[i], valueHash(peek(e, fps[i])));
+            }
+        }
+
+        @OnEntityPropertyCountChanged
+        public void onPropertyCountChanged(Entity e) {
+            var m = known("count change", e);
+            if (m == null) return;
+            var real = valueHashes(e);
+            m.values().keySet().removeIf(fp -> !exists(real, e, fp));
+        }
+
+        @OnEntityEntered
+        public void onEntered(Entity e) {
+            var m = known("enter", e);
+            if (m == null) return;
+            var values = rebaselineOnEnter ? valueHashes(e) : m.values();
+            entities.put(e.getIndex(), new MirrorEntity(m.dtName(), m.serial(), m.handle(), true, values));
+        }
+
+        @OnEntityLeft
+        public void onLeft(Entity e) {
+            var m = known("leave", e);
+            if (m == null) return;
+            entities.put(e.getIndex(), new MirrorEntity(m.dtName(), m.serial(), m.handle(), false, m.values()));
+        }
+
+        @OnEntityDeleted
+        public void onDeleted(Entity e) {
+            if (entities.remove(e.getIndex()) == null) sequenceViolation("delete unknown", e);
+        }
+
+        private MirrorEntity known(String what, Entity e) {
+            var m = entities.get(e.getIndex());
+            if (m == null) sequenceViolation(what + " unknown", e);
+            return m;
+        }
+
+        private void sequenceViolation(String what, Entity e) {
+            kinds.merge("mirror sequence " + what + " " + e.getDtClass().getDtName(), 1, Integer::sum);
+        }
+    }
+
     record Snapshot(String dtName, boolean active, long hash) {
     }
 
@@ -67,10 +184,8 @@ public class Main {
         for (var it = entities.stream().iterator(); it.hasNext(); ) {
             Entity e = it.next();
             long hash = e.getSerial();
-            for (var fpi = e.getState().fieldPathIterator(); fpi.hasNext(); ) {
-                FieldPath fp = fpi.next();
-                hash = hash * 31 + fp.hashCode();
-                hash = hash * 31 + valueHash(e.getPropertyForFieldPath(fp));
+            for (var value : valueHashes(e).entrySet()) {
+                hash += (value.getKey().hashCode() * 31L + value.getValue()) * 0x9E3779B97F4A7C15L;
             }
             result.put(e.getIndex(), new Snapshot(e.getDtClass().getDtName(), e.isActive(), hash));
         }
@@ -90,25 +205,176 @@ public class Main {
         return v.hashCode();
     }
 
-    static String state(Snapshot s) {
-        return s.active() ? "active " : "inactive ";
+    static Object peek(Entity e, FieldPath fp) {
+        try {
+            return e.getPropertyForFieldPath(fp);
+        } catch (RuntimeException ex) {
+            return null;
+        }
     }
 
-    static void check(String replay, int step) throws Exception {
+    static boolean exists(Map<FieldPath, Integer> real, Entity e, FieldPath fp) {
+        return real.containsKey(fp) || peek(e, fp) != null;
+    }
+
+    static Map<FieldPath, Integer> valueHashes(Entity e) {
+        var values = new HashMap<FieldPath, Integer>();
+        for (var fpi = e.getState().fieldPathIterator(); fpi.hasNext(); ) {
+            var fp = fpi.next();
+            values.put(fp, valueHash(e.getPropertyForFieldPath(fp)));
+        }
+        return values;
+    }
+
+    record View(String dtName, long identity, boolean active) {
+    }
+
+    static String state(boolean active) {
+        return active ? "active " : "inactive ";
+    }
+
+    static String structuralKind(String prefix, View expected, View actual) {
+        if (actual == null) return prefix + "missing " + state(expected.active()) + expected.dtName();
+        if (expected == null) return prefix + "extra " + state(actual.active()) + actual.dtName();
+        if (!expected.dtName().equals(actual.dtName())) return prefix + "class " + expected.dtName() + " -> " + actual.dtName();
+        if (expected.identity() != actual.identity()) return prefix + "identity " + expected.dtName();
+        if (expected.active() != actual.active()) {
+            return prefix + "activity " + state(expected.active()) + "-> " + state(actual.active()) + expected.dtName();
+        }
+        return null;
+    }
+
+    static String valuesKind(String prefix, View view) {
+        return prefix + "values " + state(view.active()) + view.dtName();
+    }
+
+    record PathDifference(FieldPath fp, String kind) {
+    }
+
+    static List<PathDifference> pathDifferences(MirrorEntity m, Entity e) {
+        var real = valueHashes(e);
+        var paths = new TreeSet<FieldPath>(FieldPathUtil::compare);
+        paths.addAll(m.values().keySet());
+        paths.addAll(real.keySet());
+        var result = new ArrayList<PathDifference>();
+        for (var fp : paths) {
+            var mirrorHash = m.values().get(fp);
+            if (mirrorHash == null) {
+                result.add(new PathDifference(fp, "unannounced in real"));
+                continue;
+            }
+            var realHash = real.get(fp);
+            if (realHash == null) {
+                var value = peek(e, fp);
+                if (value == null) {
+                    result.add(new PathDifference(fp, "stale in mirror"));
+                    continue;
+                }
+                realHash = valueHash(value);
+            }
+            if (!mirrorHash.equals(realHash)) {
+                result.add(new PathDifference(fp, "changed unannounced"));
+            }
+        }
+        return result;
+    }
+
+    static void describeValueDifferences(MirrorEntity m, Entity e, List<PathDifference> differences, Map<String, Integer> kinds, boolean print) {
+        var shown = 0;
+        for (var d : differences) {
+            kinds.merge("  path " + d.kind(), 1, Integer::sum);
+            if (print && shown++ < 8) {
+                String name;
+                try {
+                    name = e.getNameForFieldPath(d.fp());
+                } catch (RuntimeException ex) {
+                    name = "?";
+                }
+                System.out.println("    " + e.getDtClass().getDtName() + "#" + e.getIndex() + " " + d.fp() + " " + name + ": " + d.kind()
+                        + ", mirror " + m.values().get(d.fp()) + " real value " + display(peek(e, d.fp())));
+            }
+        }
+    }
+
+    static String display(Object v) {
+        if (v instanceof Object[] a) return Arrays.deepToString(a);
+        if (v instanceof int[] a) return Arrays.toString(a);
+        if (v instanceof long[] a) return Arrays.toString(a);
+        if (v instanceof float[] a) return Arrays.toString(a);
+        return String.valueOf(v);
+    }
+
+    static void printKinds(Map<String, Integer> kinds) {
+        kinds.entrySet().stream()
+                .sorted((a, b) -> b.getValue() - a.getValue())
+                .forEach(e -> System.out.println("  " + e.getValue() + " " + e.getKey()));
+    }
+
+    static int compareMirror(Mirror mirror, Entities entities, int detail) {
+        var detailed = 0;
+        var actual = new TreeMap<Integer, Entity>();
+        for (var it = entities.stream().iterator(); it.hasNext(); ) {
+            Entity e = it.next();
+            actual.put(e.getIndex(), e);
+        }
+        var indices = new TreeSet<>(mirror.entities.keySet());
+        indices.addAll(actual.keySet());
+        var differing = 0;
+        for (var idx : indices) {
+            var m = mirror.entities.get(idx);
+            var e = actual.get(idx);
+            var expected = e == null ? null : new View(e.getDtClass().getDtName(), Objects.hash(e.getSerial(), e.getHandle()), e.isActive());
+            var observed = m == null ? null : new View(m.dtName(), Objects.hash(m.serial(), m.handle()), m.active());
+            var kind = structuralKind("mirror ", expected, observed);
+            if (kind == null) {
+                var differences = pathDifferences(m, e);
+                if (!differences.isEmpty()) {
+                    kind = valuesKind("mirror ", expected);
+                    describeValueDifferences(m, e, differences, mirror.kinds, detailed++ < detail);
+                }
+            }
+            if (kind != null) {
+                differing++;
+                mirror.kinds.merge(kind, 1, Integer::sum);
+            }
+        }
+        return differing;
+    }
+
+    static void check(String replay, int step, boolean linearMirror, int detail) throws Exception {
         var recorder = new Recorder(step);
+        var linearKinds = new TreeMap<String, Integer>();
+        var linear = new LinearMirror(step, linearKinds, detail);
         try (var source = new MappedFileSource(replay)) {
-            new SimpleRunner(source).runWith(recorder);
+            if (linearMirror) {
+                new SimpleRunner(source).runWith(recorder, linear);
+            } else {
+                new SimpleRunner(source).runWith(recorder);
+            }
+        }
+        if (linearMirror) {
+            System.out.println(replay + " linear mirror checks " + linear.checks + " inexact " + linear.inexact);
+            printKinds(linearKinds);
         }
         var ticks = new ArrayList<>(recorder.states.keySet());
         Collections.shuffle(ticks, new Random(42));
         var inexact = 0;
         var kinds = new TreeMap<String, Integer>();
+        var mirrorKinds = new TreeMap<String, Integer>();
+        var mirrorInexact = 0;
+        var mirror = new Mirror(mirrorKinds, false);
         try (var source = new MappedFileSource(replay)) {
-            var runner = new ControllableRunner(source).runWith(new Seeker());
+            var runner = new ControllableRunner(source).runWith(new Seeker(), mirror);
             try {
                 for (var tick : ticks) {
                     runner.seek(tick);
-                    var actual = snapshot(runner.getContext().getProcessor(Entities.class));
+                    var entities = runner.getContext().getProcessor(Entities.class);
+                    var mirrorDiffering = compareMirror(mirror, entities, detail);
+                    if (mirrorDiffering > 0) {
+                        mirrorInexact++;
+                        System.out.println(replay + " tick " + tick + " mirror differing " + mirrorDiffering);
+                    }
+                    var actual = snapshot(entities);
                     var expected = recorder.states.get(tick);
                     var indices = new TreeSet<>(expected.keySet());
                     indices.addAll(actual.keySet());
@@ -118,13 +384,8 @@ public class Main {
                         var act = actual.get(idx);
                         if (Objects.equals(exp, act)) continue;
                         differing++;
-                        String kind;
-                        if (act == null) kind = "missing " + state(exp) + exp.dtName();
-                        else if (exp == null) kind = "extra " + state(act) + act.dtName();
-                        else if (!exp.dtName().equals(act.dtName())) kind = "class " + exp.dtName() + " -> " + act.dtName();
-                        else if (exp.active() != act.active()) kind = "activity " + state(exp) + "-> " + state(act) + exp.dtName();
-                        else kind = "values " + state(exp) + exp.dtName();
-                        kinds.merge(kind, 1, Integer::sum);
+                        var kind = structuralKind("", view(exp), view(act));
+                        kinds.merge(kind != null ? kind : valuesKind("", view(exp)), 1, Integer::sum);
                     }
                     if (differing > 0) {
                         inexact++;
@@ -137,20 +398,52 @@ public class Main {
             }
         }
         System.out.println(replay + " seeks " + ticks.size() + " inexact " + inexact);
-        kinds.entrySet().stream()
-                .sorted((a, b) -> b.getValue() - a.getValue())
-                .forEach(e -> System.out.println("  " + e.getValue() + " " + e.getKey()));
+        printKinds(kinds);
+        System.out.println(replay + " mirror checks " + ticks.size() + " inexact " + mirrorInexact);
+        printKinds(mirrorKinds);
+    }
+
+    static View view(Snapshot s) {
+        return s == null ? null : new View(s.dtName(), 0, s.active());
+    }
+
+    static int intArg(String[] args, int i, int min) {
+        if (i >= args.length) {
+            fail("missing value for " + args[i - 1]);
+        }
+        try {
+            var value = Integer.parseInt(args[i]);
+            if (value < min) {
+                fail(args[i - 1] + " must be at least " + min);
+            }
+            return value;
+        } catch (NumberFormatException ex) {
+            fail("invalid value for " + args[i - 1] + ": " + args[i]);
+            return 0;
+        }
+    }
+
+    static void fail(String message) {
+        System.err.println(message);
+        System.err.println("usage: [--step N] [--linear-mirror] [--mirror-detail N] replay...");
+        System.exit(2);
     }
 
     public static void main(String[] args) throws Exception {
         var step = 3000;
+        var detail = 0;
+        var linearMirror = false;
         var i = 0;
-        if (args.length > 1 && args[0].equals("--step")) {
-            step = Integer.parseInt(args[1]);
-            i = 2;
+        for (; i < args.length && args[i].startsWith("--"); i++) {
+            switch (args[i]) {
+                case "--step" -> step = intArg(args, ++i, 1);
+                case "--mirror-detail" -> detail = intArg(args, ++i, 0);
+                case "--linear-mirror" -> linearMirror = true;
+                default -> fail("unknown option " + args[i]);
+            }
         }
         for (; i < args.length; i++) {
-            check(args[i], step);
+            check(args[i], step, linearMirror, detail);
         }
     }
 
