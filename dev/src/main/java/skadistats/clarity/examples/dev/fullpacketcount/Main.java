@@ -1,6 +1,6 @@
 package skadistats.clarity.examples.dev.fullpacketcount;
 
-import skadistats.clarity.processor.reader.OnMessage;
+import skadistats.clarity.processor.reader.OnFullPacket;
 import skadistats.clarity.processor.runner.Context;
 import skadistats.clarity.processor.runner.SimpleRunner;
 import skadistats.clarity.source.MappedFileSource;
@@ -24,7 +24,7 @@ public class Main {
     private int firstTick = -1;
     private int lastTick = -1;
 
-    @OnMessage(Demo.CDemoFullPacket.class)
+    @OnFullPacket
     public void onFullPacket(Context ctx, Demo.CDemoFullPacket m) {
         count++;
         int t = ctx.getTick();
