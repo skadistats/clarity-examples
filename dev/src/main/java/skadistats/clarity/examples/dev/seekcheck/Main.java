@@ -27,7 +27,10 @@ import java.util.TreeSet;
  * Regression check for seeking. Plays the replay linearly and records the complete entity state (class, serial and
  * every property value of every entity) at every {@code step}th tick, then seeks to those ticks in random order with
  * a {@link ControllableRunner} and compares. Prints one line per inexact seek and a summary per replay, with the
- * differing entities grouped by kind (missing, extra, other class, other values) and class.
+ * differing entities grouped by kind (missing, extra, other class, other activity, other values), activity and
+ * class. Entities that are inactive (out of PVS) are not part of a full packet, so after a seek they may be missing.
+ * Seeks start from the latest full packet the runner has indexed so far, which depends on earlier seeks, so the
+ * result for a tick can depend on the seek order (fixed seed).
  * <p>Arguments: {@code [--step N] replay...}, default step 3000.
  * <p>Run: {@code ./gradlew :dev:seekcheckRun --args "path/to/replay.dem"}
  */
@@ -56,7 +59,7 @@ public class Main {
     public static class Seeker {
     }
 
-    record Snapshot(String dtName, long hash) {
+    record Snapshot(String dtName, boolean active, long hash) {
     }
 
     static Map<Integer, Snapshot> snapshot(Entities entities) {
@@ -69,7 +72,7 @@ public class Main {
                 hash = hash * 31 + fp.hashCode();
                 hash = hash * 31 + valueHash(e.getPropertyForFieldPath(fp));
             }
-            result.put(e.getIndex(), new Snapshot(e.getDtClass().getDtName(), hash));
+            result.put(e.getIndex(), new Snapshot(e.getDtClass().getDtName(), e.isActive(), hash));
         }
         return result;
     }
@@ -85,6 +88,10 @@ public class Main {
         if (v instanceof Float f) return Float.floatToIntBits(f);
         if (v.hashCode() == System.identityHashCode(v)) return v.getClass().getName().hashCode();
         return v.hashCode();
+    }
+
+    static String state(Snapshot s) {
+        return s.active() ? "active " : "inactive ";
     }
 
     static void check(String replay, int step) throws Exception {
@@ -112,10 +119,11 @@ public class Main {
                         if (Objects.equals(exp, act)) continue;
                         differing++;
                         String kind;
-                        if (act == null) kind = "missing " + exp.dtName();
-                        else if (exp == null) kind = "extra " + act.dtName();
+                        if (act == null) kind = "missing " + state(exp) + exp.dtName();
+                        else if (exp == null) kind = "extra " + state(act) + act.dtName();
                         else if (!exp.dtName().equals(act.dtName())) kind = "class " + exp.dtName() + " -> " + act.dtName();
-                        else kind = "values " + exp.dtName();
+                        else if (exp.active() != act.active()) kind = "activity " + state(exp) + "-> " + state(act) + exp.dtName();
+                        else kind = "values " + state(exp) + exp.dtName();
                         kinds.merge(kind, 1, Integer::sum);
                     }
                     if (differing > 0) {
