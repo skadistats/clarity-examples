@@ -170,6 +170,7 @@ Every example has a class comment in its `Main.java` explaining what it demonstr
 | `s2effectdispatch` | a custom event resolving names through a string table | Source 2 |
 | `seek` | `ControllableRunner.seek` benchmark | all |
 | `spawngroups` | spawn group messages and manifests | Source 2 |
+| `stuns` | stun time per hero from `@OnModifierAdded` / `@OnModifierRemoved`, checked against combat log and game stat | Dota 2 (S2) |
 | `tick` | `@OnTickStart` / `@OnTickEnd` and synthetic ticks | all |
 
 ### AllChat
