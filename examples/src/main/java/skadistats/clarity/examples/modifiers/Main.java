@@ -2,37 +2,57 @@ package skadistats.clarity.examples.modifiers;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import skadistats.clarity.processor.modifiers.OnModifierTableEntry;
+import skadistats.clarity.processor.modifiers.Modifier;
+import skadistats.clarity.processor.modifiers.OnModifierAdded;
+import skadistats.clarity.processor.modifiers.OnModifierChanged;
+import skadistats.clarity.processor.modifiers.OnModifierRemoved;
+import skadistats.clarity.processor.runner.Context;
 import skadistats.clarity.processor.runner.SimpleRunner;
 import skadistats.clarity.source.MappedFileSource;
-import skadistats.clarity.wire.dota.common.proto.DOTAModifiers;
 import skadistats.clarity.examples.shared.ReplayChooser;
 import skadistats.clarity.examples.shared.Category;
 import skadistats.clarity.examples.shared.Example;
 
 
 /**
- * Prints every modifier (buff/debuff) table entry of a Dota 2 replay.
+ * Prints the lifecycle of every modifier (buff/debuff) of a Dota 2 or Deadlock replay.
  *
- * <p>Demonstrates {@link OnModifierTableEntry}, an event that Clarity raises for each entry with data in the
- * {@code "ActiveModifiers"} string table, already decoded to a {@code CDOTAModifierBuffTableEntry} protobuf message.
- * Each entry is printed with its protobuf {@code toString()}.
+ * <p>Demonstrates {@link OnModifierAdded}, {@link OnModifierChanged} and {@link OnModifierRemoved}, which Clarity
+ * raises when a modifier appears, when something but its renewal changes (for example the stack count), and when it
+ * ends. Each line shows the tick, the modifier name, the handle of the entity it is on, the stack count and the
+ * duration. Deadlock has no modifier names; there the type id is printed in hex.
  *
- * <p>Dota 2 only; the processor is documented as Dota 2 and uses the Dota modifier message type. Logs the total run time.
+ * <p>Logs the total run time.
  *
  * <p>Run:
  * <pre>
  * ./gradlew :examples:modifiersRun --args "path/to/replay.dem"
  * </pre>
  */
-@Example(name = "modifiers", description = "Print modifier/buff table entries from replay", category = Category.DOCS)
+@Example(name = "modifiers", description = "Print modifier/buff lifecycle events from replay", category = Category.DOCS)
 public class Main {
 
-    // Handler signature: ([Context ctx,] CDOTAModifierBuffTableEntry entry). If an entry fails to parse, Clarity logs it
-    // and passes the incomplete message.
-    @OnModifierTableEntry()
-    public void onModifierEntry(DOTAModifiers.CDOTAModifierBuffTableEntry e) {
-        System.out.println(e);
+    // Handler signature: ([Context ctx,] Modifier modifier)
+    @OnModifierAdded
+    public void onAdded(Context ctx, Modifier m) {
+        print(ctx, "ADDED  ", m);
+    }
+
+    // Handler signature: ([Context ctx,] Modifier previous, Modifier current)
+    @OnModifierChanged
+    public void onChanged(Context ctx, Modifier previous, Modifier current) {
+        print(ctx, "CHANGED", current);
+    }
+
+    @OnModifierRemoved
+    public void onRemoved(Context ctx, Modifier m) {
+        print(ctx, "REMOVED", m);
+    }
+
+    private static void print(Context ctx, String what, Modifier m) {
+        System.out.printf("[%d] %s %s parent=%d stacks=%d duration=%.1f%n",
+                ctx.getTick(), what, m.getName() != null ? m.getName() : String.format("0x%x", m.getTypeId()),
+                m.getParent(), m.getStackCount(), m.getDuration());
     }
 
     private final Logger log = LoggerFactory.getLogger(Main.class);

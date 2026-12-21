@@ -160,7 +160,7 @@ Every example has a class comment in its `Main.java` explaining what it demonstr
 | `livesource` | `LiveSource` on a replay that is still being written | all |
 | `matchend` | `ControllableRunner.seek` to the last tick, reading the scoreboard entities | Dota 2 (S1, S2) |
 | `metadata` | `Clarity.metadataForFile` on a Dota match metadata file | Dota 2 (S2) |
-| `modifiers` | `@OnModifierTableEntry` | Dota 2 |
+| `modifiers` | `@OnModifierAdded` / `@OnModifierChanged` / `@OnModifierRemoved` | Dota 2, Deadlock |
 | `particles` | particle manager messages, `@Insert`, `Entities.getByHandle` | Dota 2, CS2, Deadlock |
 | `position` | hero positions from cell + vector properties, `@OnTickEnd` | Dota 2 (S2) |
 | `propertychange` | `@OnEntityPropertyChanged` with class and property patterns | Dota 2 (S2) |
