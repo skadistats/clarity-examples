@@ -19,9 +19,9 @@ repositories {
 }
 
 dependencies {
-    api("com.skadistats:clarity:5.1.0")
+    api("com.skadistats:clarity:5.2.0")
     api("ch.qos.logback:logback-classic:1.5.32")
-    annotationProcessor("com.skadistats:clarity:5.1.0")
+    annotationProcessor("com.skadistats:clarity:5.2.0")
 }
 
 tasks.register("verifyExampleNames") {
